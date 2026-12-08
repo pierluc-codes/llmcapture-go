@@ -6,15 +6,65 @@ Go implementation of llmcapture (package `llmcapture`):
 go get github.com/pierluc-codes/llmcapture-go
 ```
 
-Wraps an LLM client so every call is published to NATS as two JSON messages,
-`llm.req` before the call and `llm.resp` after it.
+Wraps an LLM client so every call is published as two JSON messages, `llm.req`
+before the call and `llm.resp` after it.
+
+## Usage
 
 ```go
-gen := llmcapture.Wrap(client.Models, jspub.New(js)).WithAttr("service", "my-service")
-resp, err := gen.GenerateContent(ctx, model, contents, cfg)
+import (
+	"github.com/pierluc-codes/llmcapture-go"
+	"github.com/pierluc-codes/llmcapture-go/fspub"
+	"google.golang.org/genai"
+)
+
+client, err := genai.NewClient(ctx, nil) // reads GEMINI_API_KEY
+if err != nil {
+	return err
+}
+
+// 1. A publisher: local files here, or jspub.New(js) for JetStream (below).
+pub := fspub.New("/var/lib/my-service/llm")
+defer pub.Close() // seals its open files into segments
+
+// 2. Wrap the client once.
+gen := llmcapture.Wrap(client.Models, pub).WithAttr("service", "my-service")
+
+// 3. Per call site: attrs to join on, and what a failed publish does.
+r, err := gen.WithAttr("user_id", "u-42").
+	WithPolicy(llmcapture.Policy{Request: llmcapture.Required}).
+	Generate(ctx, "gemini-2.5-flash", genai.Text("Hello"), nil)
+if errors.Is(err, llmcapture.ErrRequestNotPersisted) {
+	return err // not captured, so not called: nothing billed, safe to retry
+}
+if err != nil {
+	if r != nil {
+		log.Printf("call %s failed", r.CallID) // the failure is on record under this id
+	}
+	return err
+}
+fmt.Println(r.CallID, r.Response.Text())
 ```
 
-The publisher is anything with `Publish(ctx, subject, msgID, payload)`.
+Code that takes a `*genai.Models`-shaped interface can keep calling
+`gen.GenerateContent(ctx, model, contents, cfg)` instead of `Generate`.
+
+To publish to NATS JetStream instead (a stream must bind `llm.>`):
+
+```go
+nc, err := nats.Connect(nats.DefaultURL)
+if err != nil {
+	return err
+}
+js, err := jetstream.New(nc)
+if err != nil {
+	return err
+}
+pub := jspub.New(js)
+```
+
+The publisher is anything with `Publish(ctx, subject, msgID, payload)`: `jspub`
+(NATS JetStream) and `fspub` (local files) ship with the module.
 
 `GenerateContent` has genai's signature, so a `Capturer` drops in for
 `*genai.Models`. `Generate` takes the same arguments and returns a `Result`:
@@ -26,6 +76,11 @@ usual Go convention, the `Result` comes back alongside an error whenever a
 
 - `WithSubjects(request, response)`: where the two messages go (default
   `llm.req`, `llm.resp`).
+- `WithBestEffortPublisher(pub)`: send `BestEffort` messages to `pub`
+  instead, e.g. `fspub.New(dir, fspub.NoSync())`, which does not wait for
+  fsync. `Required` messages still go to the publisher given to `Wrap`.
+  `defer` its `Close()` as for the main publisher, or its last file stays
+  unsealed until `Drain`.
 - `WithBestEffortTimeout(d)`: how long a `BestEffort` publish may take (default
   500 ms, also used for `<= 0`). It is short because a slow publish delays the
   call even though it cannot fail it.
@@ -50,7 +105,73 @@ Both errors wrap `ErrNotPersisted`.
 `Required` is only as strong as `Publish`: it must return nil only once the
 message is stored. `jspub.New(js)` is a JetStream publisher that waits for the
 PubAck and fails when no stream binds the subject; a core NATS publish returns
-before anything is stored.
+before anything is stored. `fspub.New(dir)` returns once the line is fsynced.
+
+## Filesystem sink
+
+`fspub.New(dir)` appends each message as one compact JSON line to its own
+buffer file, `<dir>/<subject>/buffer/<random>.jsonl`, and fsyncs it before
+returning. Each `Publisher` writes its own files, so any number of processes
+can publish to the same dir without sharing a file.
+
+After a minute, or on `pub.Close()`, a `Publisher` seals its file: it fsyncs
+it and renames it to a segment, `<dir>/<subject>/<random>.jsonl`, and starts
+a new file at its next publish. A segment never changes once it exists, so
+upload or read every segment and delete what you took; there is no day or
+other boundary to wait for. Partition downstream on `started_at` (`llm.req`)
+or `finished_at` (`llm.resp`). Dedupe on `call_id`:
+
+```sh
+duckdb -c "SELECT DISTINCT ON (call_id) call_id, model FROM 'dir/llm.req/*.jsonl'"
+```
+
+`fspub.Drain(dir)` handles the files a `Publisher` leaves behind when it
+crashes or a write fails. Run it from the upload job before it lists
+segments (`pub.Drain()` does the same on the publisher's dir), or with the
+CLI:
+
+```sh
+go install github.com/pierluc-codes/llmcapture-go/cmd/fspub-drain@latest
+fspub-drain <dir>   # exits 1 on error
+```
+
+- A `Publisher` holds its file's `flock` until it seals it (the kernel drops
+  it when the process dies). `Drain` takes only files nobody holds, without
+  waiting, writes their lines to a new segment per subject, one per 256
+  files so a large backlog stays under the open-file limit (none if there is
+  nothing to keep), and removes them. `Drain` and `Publish` never wait on
+  each other.
+- A crash mid-append, or a failed write or fsync, can leave a torn line, and
+  a crash can leave a line whose middle came back zeroed. Its publish never
+  returned nil, so nothing acknowledged is lost. `Drain` drops every line
+  that is not complete, valid JSON.
+- `Drain` writes a segment under a hidden temp name, fsyncs it and renames it
+  into place, so a power loss mid-`Drain` loses nothing. A crash after the
+  segment is in place but before its files are removed makes the next run
+  copy those lines again: dedupe on `call_id`.
+- Several `Drain`s may run at once; each skips files another holds. `Drain`
+  fails if `dir` does not exist, so a mistyped path in a cron job is an
+  error, not a silent no-op. A `Publisher` creates `dir` only on its first
+  publish, so create it at deploy time (`0700`, owned by the service user)
+  or a scheduled `Drain` fails until the first LLM call. Symlinks are skipped. A subject or file that
+  fails does not stop the others; their errors are joined.
+- A seal that fails, on the timer, is logged with `slog`; the file is
+  released and `Drain` moves its lines.
+- `fspub.New(dir, fspub.NoSync())` skips the fsync on each publish: a line
+  survives the process crashing but not the OS, and `Publish` takes
+  microseconds instead of a disk flush. Use it for `BestEffort` messages
+  only, through `WithBestEffortPublisher`. After a power loss, any line since
+  the OS last flushed can be corrupt, not just the last one; `Drain` drops
+  them. Sealing fsyncs the file all the same.
+- A retried publish appends a second line: dedupe on `call_id`.
+- Publishes from one `Publisher` are serialized. One waiting for another
+  returns when its context ends; the one writing cannot be interrupted, so on
+  a stalled disk it alone overruns its timeout.
+- After a failed write or fsync, the `Publisher` releases the file unsealed,
+  since its tail is unknown, and moves to a new one.
+- `Publish` after `Close` fails.
+- Subjects starting with `.` are rejected. Files are `0600` and dirs `0700`
+  (they hold prompts), so publishers and `Drain` must run as the same user.
 
 ## Messages
 
@@ -62,10 +183,11 @@ dedupes a retried publish without dropping one of the pair.
   `config`. Published before the call, so a call that never returns (hang,
   crash, OOM kill) still has a record: a request with no response.
 - `llm.resp` (`Response`): `call_id`, `model`, `attrs`, `duration_ns`,
-  `response`, `error`. Published for every call that returns, failed ones
-  included. `model` and `attrs` repeat the request's, so a response can be
-  attributed even when its request was lost. `duration_ns` times the LLM call
-  only, not the `llm.req` publish.
+  `finished_at`, `response`, `error`. Published for every call that returns,
+  failed ones included. `model` and `attrs` repeat the request's, so a
+  response can be attributed even when its request was lost. `duration_ns`
+  times the LLM call only, not the `llm.req` publish; `finished_at` is when
+  that call returned (UTC).
 
 `contents`, `config` and `response` keep genai's JSON field names. Every byte
 field becomes `{sha256, size}` (an `inlineData` blob becomes
@@ -88,13 +210,14 @@ uses a context detached from it, so a canceled call is still recorded.
 - **Timeouts are ambiguous.** A publish that times out may still have been
   stored. Under `Required` the call fails anyway: a stored request then has no
   response, and a stored response's answer is withheld.
+- **fspub is Unix-only** (`syscall.Flock`; it builds only for Unix targets).
 
 ## Scope
 
 Only Gemini (`google.golang.org/genai`) `GenerateContent`. Streaming
 (`GenerateContentStream`) and other providers are not captured.
 
-Nothing is stored unless a JetStream stream binds the subjects.
+With `jspub`, nothing is stored unless a JetStream stream binds the subjects.
 
 ## Development
 

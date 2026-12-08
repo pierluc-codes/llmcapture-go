@@ -78,6 +78,13 @@ func WithBestEffortTimeout(d time.Duration) Option {
 	return func(c *Capturer) { c.bestEffortTimeout = d }
 }
 
+// WithBestEffortPublisher sends BestEffort messages to pub instead of the
+// publisher given to Wrap, e.g. an fspub.NoSync one that does not wait for
+// fsync, since a BestEffort message may be lost anyway.
+func WithBestEffortPublisher(pub Publisher) Option {
+	return func(c *Capturer) { c.bestEffortPub = pub }
+}
+
 const (
 	// DefaultBestEffortTimeout bounds each BestEffort publish; see
 	// WithBestEffortTimeout.
@@ -118,6 +125,7 @@ type Response struct {
 	Model      string            `json:"model"`
 	Attrs      map[string]string `json:"attrs,omitempty"`
 	DurationNS int64             `json:"duration_ns"`
+	FinishedAt time.Time         `json:"finished_at"`
 	Response   any               `json:"response,omitempty"`
 	Error      string            `json:"error,omitempty"`
 }
@@ -137,6 +145,7 @@ func Wrap(next Generator, pub Publisher, opts ...Option) *Capturer {
 type Capturer struct {
 	next              Generator
 	pub               Publisher
+	bestEffortPub     Publisher // nil: pub
 	reqSubject        string
 	respSubject       string
 	policy            Policy
@@ -191,7 +200,7 @@ func (c *Capturer) Generate(ctx context.Context, model string, contents []*genai
 		return &Result{Response: resp}, callErr
 	}
 	r := &Result{CallID: id.String()}
-	if err := c.publishRequest(ctx, r.CallID, time.Now(), model, contents, cfg); err != nil {
+	if err := c.publishRequest(ctx, r.CallID, wall.now(), model, contents, cfg); err != nil {
 		if c.policy.Request == Required {
 			return r, fmt.Errorf("%w: %w", ErrRequestNotPersisted, err)
 		}
@@ -199,11 +208,11 @@ func (c *Capturer) Generate(ctx context.Context, model string, contents []*genai
 	} else {
 		r.RequestPersisted = true
 	}
-	start := time.Now()
+	start := wall.now()
 	resp, callErr := c.next.GenerateContent(ctx, model, contents, cfg)
-	d := time.Since(start)
+	end := wall.now()
 	// Detached so a canceled call is still recorded.
-	if err := c.publishResponse(context.WithoutCancel(ctx), r.CallID, model, d, resp, callErr); err != nil {
+	if err := c.publishResponse(context.WithoutCancel(ctx), r.CallID, model, start, end, resp, callErr); err != nil {
 		if c.policy.Response == Required {
 			return r, errors.Join(callErr, fmt.Errorf("%w: %w", ErrResponseNotPersisted, err))
 		}
@@ -214,6 +223,15 @@ func (c *Capturer) Generate(ctx context.Context, model string, contents []*genai
 	r.Response = resp
 	return r, callErr
 }
+
+// clock reads the wall clock; tests swap it to step it.
+type clock interface{ now() time.Time }
+
+type sysClock struct{}
+
+func (sysClock) now() time.Time { return time.Now() }
+
+var wall clock = sysClock{}
 
 // GenerateContent is Generate with genai's signature, so a Capturer drops in
 // for *genai.Models.
@@ -241,8 +259,10 @@ func (c *Capturer) publishRequest(ctx context.Context, callID string, start time
 	return c.publish(ctx, c.policy.Request, c.reqSubject, callID+".req", msg)
 }
 
-func (c *Capturer) publishResponse(ctx context.Context, callID, model string, d time.Duration, resp *genai.GenerateContentResponse, callErr error) error {
-	msg := Response{CallID: callID, Model: model, Attrs: c.attrs, DurationNS: d.Nanoseconds()}
+// publishResponse publishes the call that ran from start to end. Sub uses the
+// monotonic clock, so a step of the wall clock moves end but not the duration.
+func (c *Capturer) publishResponse(ctx context.Context, callID, model string, start, end time.Time, resp *genai.GenerateContentResponse, callErr error) error {
+	msg := Response{CallID: callID, Model: model, Attrs: c.attrs, DurationNS: end.Sub(start).Nanoseconds(), FinishedAt: end.UTC()}
 	if callErr != nil {
 		msg.Error = callErr.Error()
 	}
@@ -262,13 +282,15 @@ func (c *Capturer) publish(ctx context.Context, p WritePolicy, subject, msgID st
 	if err != nil {
 		return fmt.Errorf("json.Marshal(%s): %w", msgID, err)
 	}
-	timeout := c.bestEffortTimeout
+	pub, timeout := c.pub, c.bestEffortTimeout
 	if p == Required {
 		timeout = requiredTimeout
+	} else if c.bestEffortPub != nil {
+		pub = c.bestEffortPub
 	}
 	pctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if err := c.pub.Publish(pctx, subject, msgID, payload); err != nil {
+	if err := pub.Publish(pctx, subject, msgID, payload); err != nil {
 		return fmt.Errorf("Publisher.Publish(%s, %s, %d bytes): %w", subject, msgID, len(payload), err)
 	}
 	return nil

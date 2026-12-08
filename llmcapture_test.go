@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -67,6 +68,7 @@ type requestMsg struct {
 
 type responseMsg struct {
 	CallID     string         `json:"call_id"`
+	FinishedAt time.Time      `json:"finished_at"`
 	DurationNS int64          `json:"duration_ns"`
 	Response   map[string]any `json:"response"`
 	Error      string         `json:"error"`
@@ -92,7 +94,7 @@ func TestWrapPublishesRequestBeforeCallAndResponseAfter(t *testing.T) {
 	stub := &stubGenerator{resp: resp, pub: pub}
 	gen := llmcapture.Wrap(stub, pub).WithAttr("service", "svc").WithAttr("job_id", "job_1")
 
-	ctx := context.Background()
+	ctx := t.Context()
 	cfg := &genai.GenerateContentConfig{
 		SystemInstruction: genai.NewContentFromText("be brief", genai.RoleUser),
 		Temperature:       genai.Ptr[float32](0),
@@ -137,7 +139,7 @@ func TestWrapReplacesInlineDataWithDigest(t *testing.T) {
 	gen := llmcapture.Wrap(&stubGenerator{resp: &genai.GenerateContentResponse{}}, pub)
 	contents := []*genai.Content{genai.NewContentFromParts([]*genai.Part{genai.NewPartFromBytes(pdf, "application/pdf")}, genai.RoleUser)}
 
-	_, err := gen.GenerateContent(context.Background(), "m", contents, nil)
+	_, err := gen.GenerateContent(t.Context(), "m", contents, nil)
 
 	require.NoError(t, err)
 	assert.Equal(t, pdf, contents[0].Parts[0].InlineData.Data, "caller's contents must not be modified")
@@ -154,7 +156,7 @@ func TestWrapRecordsError(t *testing.T) {
 	pub := &recordingPublisher{}
 	gen := llmcapture.Wrap(&stubGenerator{err: callErr}, pub)
 
-	got, err := gen.GenerateContent(context.Background(), "m", nil, nil)
+	got, err := gen.GenerateContent(t.Context(), "m", nil, nil)
 
 	assert.Nil(t, got)
 	assert.Same(t, callErr, err)
@@ -169,7 +171,7 @@ func TestWrapIgnoresPublishFailure(t *testing.T) {
 	pub := &recordingPublisher{err: errors.New("nats down")}
 	gen := llmcapture.Wrap(&stubGenerator{resp: resp}, pub)
 
-	got, err := gen.GenerateContent(context.Background(), "m", nil, nil)
+	got, err := gen.GenerateContent(t.Context(), "m", nil, nil)
 
 	require.NoError(t, err)
 	assert.Same(t, resp, got)
@@ -177,7 +179,7 @@ func TestWrapIgnoresPublishFailure(t *testing.T) {
 }
 
 func TestWrapPublishesResponseWhenCallContextCanceled(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	pub := &recordingPublisher{}
 	gen := llmcapture.Wrap(&stubGenerator{err: context.Canceled}, pub)
@@ -193,7 +195,7 @@ func TestWithSubjects(t *testing.T) {
 	gen := llmcapture.Wrap(&stubGenerator{resp: &genai.GenerateContentResponse{}}, pub,
 		llmcapture.WithSubjects("acme.llm.request", "acme.llm.response"))
 
-	_, err := gen.GenerateContent(context.Background(), "m", nil, nil)
+	_, err := gen.GenerateContent(t.Context(), "m", nil, nil)
 
 	require.NoError(t, err)
 	require.Len(t, pub.msgs, 2)
@@ -225,7 +227,7 @@ func TestRequiredRequestBlocksCallWhenNotPersisted(t *testing.T) {
 	stub := &stubGenerator{resp: &genai.GenerateContentResponse{}}
 	gen := llmcapture.Wrap(stub, pub).WithPolicy(requiredRequest)
 
-	got, err := gen.GenerateContent(context.Background(), "m", nil, nil)
+	got, err := gen.GenerateContent(t.Context(), "m", nil, nil)
 
 	assert.Nil(t, got)
 	require.ErrorIs(t, err, llmcapture.ErrNotPersisted)
@@ -238,7 +240,7 @@ func TestRequiredRequestCallsWhenPersisted(t *testing.T) {
 	resp := &genai.GenerateContentResponse{ModelVersion: "v"}
 	gen := llmcapture.Wrap(&stubGenerator{resp: resp}, &failingOn{subject: llmcapture.SubjectResponse}).WithPolicy(requiredRequest)
 
-	got, err := gen.GenerateContent(context.Background(), "m", nil, nil)
+	got, err := gen.GenerateContent(t.Context(), "m", nil, nil)
 
 	require.NoError(t, err, "llm.resp is best effort by default")
 	assert.Same(t, resp, got)
@@ -248,7 +250,7 @@ func TestRequiredResponseWithholdsAnswerWhenNotPersisted(t *testing.T) {
 	gen := llmcapture.Wrap(&stubGenerator{resp: &genai.GenerateContentResponse{ModelVersion: "v"}},
 		&failingOn{subject: llmcapture.SubjectResponse}).WithPolicy(requiredResponse)
 
-	got, err := gen.GenerateContent(context.Background(), "m", nil, nil)
+	got, err := gen.GenerateContent(t.Context(), "m", nil, nil)
 
 	assert.Nil(t, got)
 	require.ErrorIs(t, err, llmcapture.ErrNotPersisted)
@@ -258,7 +260,7 @@ func TestRequiredResponseKeepsCallError(t *testing.T) {
 	callErr := errors.New("quota exceeded")
 	gen := llmcapture.Wrap(&stubGenerator{err: callErr}, &failingOn{subject: llmcapture.SubjectResponse}).WithPolicy(requiredResponse)
 
-	_, err := gen.GenerateContent(context.Background(), "m", nil, nil)
+	_, err := gen.GenerateContent(t.Context(), "m", nil, nil)
 
 	assert.ErrorIs(t, err, callErr)
 	assert.ErrorIs(t, err, llmcapture.ErrNotPersisted)
@@ -269,7 +271,7 @@ func TestRequiredResponseReturnsAnswerWhenPersisted(t *testing.T) {
 	gen := llmcapture.Wrap(&stubGenerator{resp: resp}, &recordingPublisher{}).
 		WithPolicy(llmcapture.Policy{Request: llmcapture.Required, Response: llmcapture.Required})
 
-	got, err := gen.GenerateContent(context.Background(), "m", nil, nil)
+	got, err := gen.GenerateContent(t.Context(), "m", nil, nil)
 
 	require.NoError(t, err)
 	assert.Same(t, resp, got)
@@ -279,8 +281,8 @@ func TestWithPolicyLeavesOriginalBestEffort(t *testing.T) {
 	resp := &genai.GenerateContentResponse{ModelVersion: "v"}
 	gen := llmcapture.Wrap(&stubGenerator{resp: resp}, &failingOn{subject: llmcapture.SubjectResponse})
 
-	_, strictErr := gen.WithPolicy(requiredResponse).GenerateContent(context.Background(), "m", nil, nil)
-	got, err := gen.GenerateContent(context.Background(), "m", nil, nil)
+	_, strictErr := gen.WithPolicy(requiredResponse).GenerateContent(t.Context(), "m", nil, nil)
+	got, err := gen.GenerateContent(t.Context(), "m", nil, nil)
 
 	require.ErrorIs(t, strictErr, llmcapture.ErrNotPersisted)
 	require.NoError(t, err)
@@ -292,7 +294,7 @@ func TestWithPolicyKeepsSubjects(t *testing.T) {
 	gen := llmcapture.Wrap(&stubGenerator{resp: &genai.GenerateContentResponse{}}, pub,
 		llmcapture.WithSubjects("a.req", "a.resp")).WithPolicy(requiredRequest)
 
-	_, err := gen.GenerateContent(context.Background(), "m", nil, nil)
+	_, err := gen.GenerateContent(t.Context(), "m", nil, nil)
 
 	require.NoError(t, err)
 	require.Len(t, pub.msgs, 2)
@@ -307,7 +309,7 @@ func TestWithAttrLeavesOriginalUnchanged(t *testing.T) {
 	b := base.WithAttr("job_id", "b").WithPolicy(requiredRequest)
 
 	for _, g := range []llmcapture.Generator{base, a, b} {
-		_, err := g.GenerateContent(context.Background(), "m", nil, nil)
+		_, err := g.GenerateContent(t.Context(), "m", nil, nil)
 		require.NoError(t, err)
 	}
 
@@ -325,7 +327,7 @@ func TestWrapDropsHTTPOptionsFromConfig(t *testing.T) {
 		HTTPOptions: &genai.HTTPOptions{Headers: http.Header{"Authorization": {"Bearer secret"}}},
 	}
 
-	_, err := gen.GenerateContent(context.Background(), "m", nil, cfg)
+	_, err := gen.GenerateContent(t.Context(), "m", nil, cfg)
 
 	require.NoError(t, err)
 	assert.NotContains(t, string(pub.msgs[0].payload), "secret")
@@ -337,7 +339,7 @@ func TestResponseCarriesModelAndAttrs(t *testing.T) {
 	pub := &recordingPublisher{}
 	gen := llmcapture.Wrap(&stubGenerator{resp: &genai.GenerateContentResponse{}}, pub).WithAttr("job_id", "job_1")
 
-	_, err := gen.GenerateContent(context.Background(), "gemini-x", nil, nil)
+	_, err := gen.GenerateContent(t.Context(), "gemini-x", nil, nil)
 
 	require.NoError(t, err)
 	var res struct {
@@ -350,7 +352,7 @@ func TestResponseCarriesModelAndAttrs(t *testing.T) {
 }
 
 func TestNotPersistedErrorsTellWhetherTheCallRan(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	_, reqErr := llmcapture.Wrap(&stubGenerator{resp: &genai.GenerateContentResponse{}}, &failingOn{subject: llmcapture.SubjectRequest}).
 		WithPolicy(requiredRequest).GenerateContent(ctx, "m", nil, nil)
 	_, respErr := llmcapture.Wrap(&stubGenerator{resp: &genai.GenerateContentResponse{}}, &failingOn{subject: llmcapture.SubjectResponse}).
@@ -379,7 +381,7 @@ func TestDurationExcludesRequestPublish(t *testing.T) {
 	pub := &slowPublisher{d: 200 * time.Millisecond}
 	gen := llmcapture.Wrap(&stubGenerator{resp: &genai.GenerateContentResponse{}}, pub)
 
-	_, err := gen.GenerateContent(context.Background(), "m", nil, nil)
+	_, err := gen.GenerateContent(t.Context(), "m", nil, nil)
 
 	require.NoError(t, err)
 	res := decode[responseMsg](t, pub.msgs[1].payload)
@@ -390,7 +392,7 @@ func TestGenerateReturnsCallIDAndPersisted(t *testing.T) {
 	resp := &genai.GenerateContentResponse{ModelVersion: "v"}
 	pub := &recordingPublisher{}
 
-	r, err := llmcapture.Wrap(&stubGenerator{resp: resp}, pub).Generate(context.Background(), "m", nil, nil)
+	r, err := llmcapture.Wrap(&stubGenerator{resp: resp}, pub).Generate(t.Context(), "m", nil, nil)
 
 	require.NoError(t, err)
 	assert.Same(t, resp, r.Response)
@@ -403,7 +405,7 @@ func TestGenerateReportsBestEffortFailures(t *testing.T) {
 	resp := &genai.GenerateContentResponse{ModelVersion: "v"}
 
 	r, err := llmcapture.Wrap(&stubGenerator{resp: resp}, &failingOn{subject: llmcapture.SubjectResponse}).
-		Generate(context.Background(), "m", nil, nil)
+		Generate(t.Context(), "m", nil, nil)
 
 	require.NoError(t, err)
 	assert.Same(t, resp, r.Response)
@@ -414,7 +416,7 @@ func TestGenerateReportsBestEffortFailures(t *testing.T) {
 func TestGenerateReturnsResultWithCallError(t *testing.T) {
 	callErr := errors.New("quota exceeded")
 
-	r, err := llmcapture.Wrap(&stubGenerator{err: callErr}, &recordingPublisher{}).Generate(context.Background(), "m", nil, nil)
+	r, err := llmcapture.Wrap(&stubGenerator{err: callErr}, &recordingPublisher{}).Generate(t.Context(), "m", nil, nil)
 
 	assert.Same(t, callErr, err)
 	require.NotNil(t, r)
@@ -426,7 +428,7 @@ func TestGenerateReturnsResultWithCallError(t *testing.T) {
 
 func TestGenerateReturnsResultWhenRequiredRequestFails(t *testing.T) {
 	r, err := llmcapture.Wrap(&stubGenerator{resp: &genai.GenerateContentResponse{}}, &failingOn{subject: llmcapture.SubjectRequest}).
-		WithPolicy(requiredRequest).Generate(context.Background(), "m", nil, nil)
+		WithPolicy(requiredRequest).Generate(t.Context(), "m", nil, nil)
 
 	require.ErrorIs(t, err, llmcapture.ErrRequestNotPersisted)
 	require.NotNil(t, r)
@@ -438,7 +440,7 @@ func TestGenerateReturnsResultWhenRequiredRequestFails(t *testing.T) {
 
 func TestGenerateReturnsResultWhenRequiredResponseFails(t *testing.T) {
 	r, err := llmcapture.Wrap(&stubGenerator{resp: &genai.GenerateContentResponse{ModelVersion: "v"}}, &failingOn{subject: llmcapture.SubjectResponse}).
-		WithPolicy(requiredResponse).Generate(context.Background(), "m", nil, nil)
+		WithPolicy(requiredResponse).Generate(t.Context(), "m", nil, nil)
 
 	require.ErrorIs(t, err, llmcapture.ErrResponseNotPersisted)
 	require.NotNil(t, r)
@@ -468,7 +470,7 @@ func TestWrapRedactsEveryByteField(t *testing.T) {
 		Parts: []*genai.FunctionResponsePart{genai.NewFunctionResponsePartFromBytes(fnImg, "image/png")},
 	}}}, genai.RoleUser)}
 
-	_, err := gen.GenerateContent(context.Background(), "m", contents, cfg)
+	_, err := gen.GenerateContent(t.Context(), "m", contents, cfg)
 
 	require.NoError(t, err)
 	assert.Equal(t, sample, cfg.SpeechConfig.VoiceConfig.ReplicatedVoiceConfig.VoiceSampleAudio, "caller's config must not be modified")
@@ -490,7 +492,7 @@ func TestWrapKeepsSchemaPropertyNamedInlineData(t *testing.T) {
 	schema := map[string]any{"type": "object", "properties": map[string]any{
 		"inlineData": map[string]any{"type": "object", "properties": map[string]any{"data": map[string]any{"type": "string"}}},
 	}}
-	_, err := gen.GenerateContent(context.Background(), "m", nil, &genai.GenerateContentConfig{ResponseJsonSchema: schema})
+	_, err := gen.GenerateContent(t.Context(), "m", nil, &genai.GenerateContentConfig{ResponseJsonSchema: schema})
 
 	require.NoError(t, err)
 	got := decode[requestMsg](t, pub.msgs[0].payload).Config["responseJsonSchema"]
@@ -500,7 +502,7 @@ func TestWrapKeepsSchemaPropertyNamedInlineData(t *testing.T) {
 func TestWrapKeepsLargeIntegers(t *testing.T) {
 	pub := &recordingPublisher{}
 	gen := llmcapture.Wrap(&stubGenerator{resp: &genai.GenerateContentResponse{}}, pub)
-	_, err := gen.GenerateContent(context.Background(), "m", nil,
+	_, err := gen.GenerateContent(t.Context(), "m", nil,
 		&genai.GenerateContentConfig{ResponseJsonSchema: map[string]any{"maximum": int64(1<<53 + 1)}})
 
 	require.NoError(t, err)
@@ -508,7 +510,7 @@ func TestWrapKeepsLargeIntegers(t *testing.T) {
 }
 
 func TestRequestPublishHonorsCallerDeadline(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	pub := &recordingPublisher{}
 	gen := llmcapture.Wrap(&stubGenerator{err: context.Canceled}, pub)
@@ -523,7 +525,7 @@ func TestPublishTimeoutFollowsPolicy(t *testing.T) {
 	pub := &recordingPublisher{}
 	gen := llmcapture.Wrap(&stubGenerator{resp: &genai.GenerateContentResponse{}}, pub)
 
-	_, err := gen.WithPolicy(requiredResponse).GenerateContent(context.Background(), "m", nil, nil)
+	_, err := gen.WithPolicy(requiredResponse).GenerateContent(t.Context(), "m", nil, nil)
 
 	require.NoError(t, err)
 	require.Len(t, pub.msgs, 2)
@@ -536,7 +538,7 @@ func TestWithBestEffortTimeout(t *testing.T) {
 	gen := llmcapture.Wrap(&stubGenerator{resp: &genai.GenerateContentResponse{}}, pub,
 		llmcapture.WithBestEffortTimeout(2*time.Second)).WithPolicy(requiredRequest)
 
-	_, err := gen.GenerateContent(context.Background(), "m", nil, nil)
+	_, err := gen.GenerateContent(t.Context(), "m", nil, nil)
 
 	require.NoError(t, err)
 	require.Len(t, pub.msgs, 2)
@@ -549,7 +551,7 @@ func TestNonPositiveBestEffortTimeoutUsesDefault(t *testing.T) {
 		pub := &recordingPublisher{}
 		gen := llmcapture.Wrap(&stubGenerator{resp: &genai.GenerateContentResponse{}}, pub, llmcapture.WithBestEffortTimeout(d))
 
-		_, err := gen.GenerateContent(context.Background(), "m", nil, nil)
+		_, err := gen.GenerateContent(t.Context(), "m", nil, nil)
 
 		require.NoError(t, err)
 		require.Len(t, pub.msgs, 2)
@@ -566,7 +568,7 @@ func TestWrapRejectsCyclicValue(t *testing.T) {
 	stub := &stubGenerator{resp: &genai.GenerateContentResponse{}}
 	gen := llmcapture.Wrap(stub, pub).WithPolicy(requiredRequest)
 
-	_, err := gen.GenerateContent(context.Background(), "m", nil, &genai.GenerateContentConfig{ResponseJsonSchema: schema})
+	_, err := gen.GenerateContent(t.Context(), "m", nil, &genai.GenerateContentConfig{ResponseJsonSchema: schema})
 
 	require.ErrorIs(t, err, llmcapture.ErrRequestNotPersisted)
 	assert.ErrorContains(t, err, "cycle")
@@ -578,7 +580,7 @@ func TestWrapKeepsSharedValues(t *testing.T) {
 	pub := &recordingPublisher{}
 	gen := llmcapture.Wrap(&stubGenerator{resp: &genai.GenerateContentResponse{}}, pub)
 
-	_, err := gen.GenerateContent(context.Background(), "m", nil,
+	_, err := gen.GenerateContent(t.Context(), "m", nil,
 		&genai.GenerateContentConfig{ResponseJsonSchema: map[string]any{"a": shared, "b": shared}})
 
 	require.NoError(t, err)
@@ -590,7 +592,7 @@ func TestWrapOmitsEmptyByteFields(t *testing.T) {
 	gen := llmcapture.Wrap(&stubGenerator{resp: &genai.GenerateContentResponse{}}, pub)
 	contents := []*genai.Content{{Parts: []*genai.Part{{Text: "x", ThoughtSignature: []byte{}}}}}
 
-	_, err := gen.GenerateContent(context.Background(), "m", contents, nil)
+	_, err := gen.GenerateContent(t.Context(), "m", contents, nil)
 
 	require.NoError(t, err)
 	assert.Equal(t, map[string]any{"text": "x"}, decode[requestMsg](t, pub.msgs[0].payload).Contents[0]["parts"].([]any)[0])
@@ -604,7 +606,7 @@ func TestWrapNestsDigestOfDataOutsideBlobs(t *testing.T) {
 		Name: "f", Args: map[string]any{"data": data, "size": "L"},
 	}}}}}
 
-	_, err := gen.GenerateContent(context.Background(), "m", contents, nil)
+	_, err := gen.GenerateContent(t.Context(), "m", contents, nil)
 
 	require.NoError(t, err)
 	part := decode[requestMsg](t, pub.msgs[0].payload).Contents[0]["parts"].([]any)[0].(map[string]any)
@@ -619,9 +621,69 @@ func TestWrapRedactsBytesInsideArrays(t *testing.T) {
 		Name: "f", Args: map[string]any{"a": [1][]byte{secret}},
 	}}}}}
 
-	_, err := gen.GenerateContent(context.Background(), "m", contents, nil)
+	_, err := gen.GenerateContent(t.Context(), "m", contents, nil)
 
 	require.NoError(t, err)
 	part := decode[requestMsg](t, pub.msgs[0].payload).Contents[0]["parts"].([]any)[0].(map[string]any)
 	assert.Equal(t, map[string]any{"a": []any{digestOf(secret)}}, part["functionCall"].(map[string]any)["args"])
+}
+
+func TestBestEffortMessagesGoToTheBestEffortPublisher(t *testing.T) {
+	pub, bestEffort := &recordingPublisher{}, &recordingPublisher{}
+	gen := llmcapture.Wrap(&stubGenerator{resp: &genai.GenerateContentResponse{}}, pub,
+		llmcapture.WithBestEffortPublisher(bestEffort)).WithPolicy(requiredRequest)
+
+	_, err := gen.GenerateContent(t.Context(), "m", nil, nil)
+
+	require.NoError(t, err)
+	require.Len(t, pub.msgs, 1)
+	assert.Equal(t, llmcapture.SubjectRequest, pub.msgs[0].subject)
+	require.Len(t, bestEffort.msgs, 1)
+	assert.Equal(t, llmcapture.SubjectResponse, bestEffort.msgs[0].subject)
+}
+
+func TestResponseRecordsWhenTheCallFinished(t *testing.T) {
+	pub := &recordingPublisher{}
+	gen := llmcapture.Wrap(&stubGenerator{resp: &genai.GenerateContentResponse{}, pub: pub}, pub)
+	before := time.Now()
+
+	_, err := gen.GenerateContent(t.Context(), "gemini-x", []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser)}, nil)
+
+	after := time.Now()
+	require.NoError(t, err)
+	require.Len(t, pub.msgs, 2)
+	res := decode[responseMsg](t, pub.msgs[1].payload)
+	assert.WithinRange(t, res.FinishedAt, before, after)
+	assert.Equal(t, time.UTC, res.FinishedAt.Location())
+}
+
+// steppingClock returns its times in turn, then the last one.
+type steppingClock struct {
+	mu    sync.Mutex
+	times []time.Time
+}
+
+func (c *steppingClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := c.times[0]
+	if len(c.times) > 1 {
+		c.times = c.times[1:]
+	}
+	return t
+}
+
+func TestFinishedAtIsTheWallClockWhenTheCallReturned(t *testing.T) {
+	start := time.Date(2000, 1, 2, 0, 0, 30, 0, time.UTC)
+	// NTP stepped the clock back during the call.
+	end := start.Add(-2 * time.Minute)
+	llmcapture.SetClock(t, &steppingClock{times: []time.Time{start, start, end}})
+	pub := &recordingPublisher{}
+	gen := llmcapture.Wrap(&stubGenerator{resp: &genai.GenerateContentResponse{}, pub: pub}, pub)
+
+	_, err := gen.GenerateContent(t.Context(), "gemini-x", []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser)}, nil)
+
+	require.NoError(t, err)
+	require.Len(t, pub.msgs, 2)
+	assert.Equal(t, end, decode[responseMsg](t, pub.msgs[1].payload).FinishedAt)
 }

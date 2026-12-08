@@ -1,7 +1,6 @@
 package jspub_test
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -34,7 +33,7 @@ func startJetStream(t *testing.T) jetstream.JetStream {
 
 func TestPublishStoresOnceWithMsgID(t *testing.T) {
 	js := startJetStream(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	stream, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "LLM", Subjects: []string{"llm.>"}})
 	require.NoError(t, err)
 	pub := jspub.New(js)
@@ -55,7 +54,7 @@ func TestPublishStoresOnceWithMsgID(t *testing.T) {
 func TestPublishFailsWhenNoStreamBindsSubject(t *testing.T) {
 	pub := jspub.New(startJetStream(t))
 
-	err := pub.Publish(context.Background(), "llm.req", "call_1.req", []byte(`{}`))
+	err := pub.Publish(t.Context(), "llm.req", "call_1.req", []byte(`{}`))
 
 	assert.Error(t, err)
 }
