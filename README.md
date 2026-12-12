@@ -108,8 +108,11 @@ if err != nil {
 pub := jspub.New(js)
 ```
 
-The publisher is anything with `Publish(ctx, subject, msgID, payload)`: `jspub`
-(NATS JetStream) and `fspub` (local files) ship with the module.
+The publisher is anything with `Publish(ctx, kind, subject, msgID, payload)`:
+`jspub` (NATS JetStream) and `fspub` (local files) ship with the module.
+`kind` is `llmcapture.KindRequest` or `llmcapture.KindResponse`, so a sink can
+store the two messages apart without parsing the subject; `jspub` and `fspub`
+ignore it.
 
 `GenerateContent` has genai's signature, so a `Capturer` drops in for
 `*genai.Models`. `Generate` takes the same arguments and returns a `Result`:

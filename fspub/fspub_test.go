@@ -113,8 +113,8 @@ func TestPublishAppendsOneCompactLinePerMessage(t *testing.T) {
 	dir := t.TempDir()
 	pub := newPub(t, dir)
 
-	require.NoError(t, pub.Publish(t.Context(), "llm.req", "a.req", []byte("{\n  \"call_id\": \"a\"\n}")))
-	require.NoError(t, pub.Publish(t.Context(), "llm.req", "b.req", []byte(`{"call_id":"b"}`)))
+	require.NoError(t, pub.Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte("{\n  \"call_id\": \"a\"\n}")))
+	require.NoError(t, pub.Publish(t.Context(), llmcapture.KindRequest, "llm.req", "b.req", []byte(`{"call_id":"b"}`)))
 
 	assert.Equal(t, []string{`{"call_id":"a"}`, `{"call_id":"b"}`}, lines(t, onlyBuffer(t, dir, "llm.req")))
 }
@@ -123,8 +123,8 @@ func TestPublishKeepsSubjectsApart(t *testing.T) {
 	dir := t.TempDir()
 	pub := newPub(t, dir)
 
-	require.NoError(t, pub.Publish(t.Context(), "llm.req", "a.req", []byte(`{"call_id":"a"}`)))
-	require.NoError(t, pub.Publish(t.Context(), "llm.resp", "a.resp", []byte(`{"call_id":"a"}`)))
+	require.NoError(t, pub.Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte(`{"call_id":"a"}`)))
+	require.NoError(t, pub.Publish(t.Context(), llmcapture.KindResponse, "llm.resp", "a.resp", []byte(`{"call_id":"a"}`)))
 
 	assert.Equal(t, []string{`{"call_id":"a"}`}, lines(t, onlyBuffer(t, dir, "llm.req")))
 	assert.Equal(t, []string{`{"call_id":"a"}`}, lines(t, onlyBuffer(t, dir, "llm.resp")))
@@ -133,8 +133,8 @@ func TestPublishKeepsSubjectsApart(t *testing.T) {
 func TestEachPublisherWritesItsOwnFile(t *testing.T) {
 	dir := t.TempDir()
 
-	require.NoError(t, newPub(t, dir).Publish(t.Context(), "llm.req", "a.req", []byte(`{"call_id":"a"}`)))
-	require.NoError(t, newPub(t, dir).Publish(t.Context(), "llm.req", "b.req", []byte(`{"call_id":"b"}`)))
+	require.NoError(t, newPub(t, dir).Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte(`{"call_id":"a"}`)))
+	require.NoError(t, newPub(t, dir).Publish(t.Context(), llmcapture.KindRequest, "llm.req", "b.req", []byte(`{"call_id":"b"}`)))
 
 	got := buffers(t, dir, "llm.req")
 	require.Len(t, got, 2)
@@ -151,7 +151,7 @@ func TestConcurrentPublishesNeverInterleave(t *testing.T) {
 	for i := range n {
 		wg.Go(func() {
 			id := strconv.Itoa(i)
-			assert.NoError(t, pub.Publish(t.Context(), "llm.req", id, []byte(`{"call_id":"`+id+`"}`)))
+			assert.NoError(t, pub.Publish(t.Context(), llmcapture.KindRequest, "llm.req", id, []byte(`{"call_id":"`+id+`"}`)))
 		})
 	}
 	wg.Wait()
@@ -166,19 +166,19 @@ func TestConcurrentPublishesNeverInterleave(t *testing.T) {
 func TestPublishRejectsUnsafeSubjects(t *testing.T) {
 	pub := newPub(t, t.TempDir())
 	for _, name := range []string{"", ".", "..", "a/b", "../x", ".hidden"} {
-		assert.Error(t, pub.Publish(t.Context(), name, "id", []byte(`{}`)), "subject %q", name)
+		assert.Error(t, pub.Publish(t.Context(), llmcapture.KindRequest, name, "id", []byte(`{}`)), "subject %q", name)
 	}
 }
 
 func TestPublishRejectsInvalidJSON(t *testing.T) {
-	err := newPub(t, t.TempDir()).Publish(t.Context(), "llm.req", "abc.req", []byte(`{nope`))
+	err := newPub(t, t.TempDir()).Publish(t.Context(), llmcapture.KindRequest, "llm.req", "abc.req", []byte(`{nope`))
 	assert.Error(t, err)
 }
 
 func TestPublishHonorsCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	err := newPub(t, t.TempDir()).Publish(ctx, "llm.req", "abc.req", []byte(`{}`))
+	err := newPub(t, t.TempDir()).Publish(ctx, llmcapture.KindRequest, "llm.req", "abc.req", []byte(`{}`))
 	assert.ErrorIs(t, err, context.Canceled)
 }
 
@@ -200,11 +200,15 @@ func TestPublishStopsWaitingForAStalledWriteWhenContextEnds(t *testing.T) {
 		s := &stallingSyncer{release: make(chan struct{})}
 		fspub.SetSyncer(t, s)
 		first := make(chan error, 1)
-		go func() { first <- pub.Publish(t.Context(), "llm.req", "a.req", []byte(`{"call_id":"a"}`)) }()
+		go func() {
+			first <- pub.Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte(`{"call_id":"a"}`))
+		}()
 		synctest.Wait() // first is stuck in its fsync
 		ctx, cancel := context.WithCancel(t.Context())
 		second := make(chan error, 1)
-		go func() { second <- pub.Publish(ctx, "llm.req", "b.req", []byte(`{"call_id":"b"}`)) }()
+		go func() {
+			second <- pub.Publish(ctx, llmcapture.KindRequest, "llm.req", "b.req", []byte(`{"call_id":"b"}`))
+		}()
 		synctest.Wait() // second waits for first
 
 		cancel()
@@ -220,7 +224,7 @@ func TestPublisherSealsItsFileAfterAMinute(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dir := t.TempDir()
 		pub := newPub(t, dir)
-		require.NoError(t, pub.Publish(t.Context(), "llm.req", "a.req", []byte(`{"call_id":"a"}`)))
+		require.NoError(t, pub.Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte(`{"call_id":"a"}`)))
 		time.Sleep(time.Minute - time.Second)
 		synctest.Wait()
 		require.Empty(t, segments(t, dir, "llm.req"), "not yet")
@@ -230,7 +234,7 @@ func TestPublisherSealsItsFileAfterAMinute(t *testing.T) {
 
 		assert.Equal(t, []string{`{"call_id":"a"}`}, segmentLines(t, dir, "llm.req"))
 		assert.Empty(t, buffers(t, dir, "llm.req"))
-		require.NoError(t, pub.Publish(t.Context(), "llm.req", "b.req", []byte(`{"call_id":"b"}`)))
+		require.NoError(t, pub.Publish(t.Context(), llmcapture.KindRequest, "llm.req", "b.req", []byte(`{"call_id":"b"}`)))
 		assert.Equal(t, []string{`{"call_id":"b"}`}, lines(t, onlyBuffer(t, dir, "llm.req")))
 	})
 }
@@ -251,7 +255,7 @@ func (r *syncRecorder) Sync(f *os.File) error {
 func TestSealMakesTheSegmentDurableEvenWithNoSync(t *testing.T) {
 	dir := t.TempDir()
 	pub := newPub(t, dir, fspub.NoSync())
-	require.NoError(t, pub.Publish(t.Context(), "llm.req", "a.req", []byte(`{"call_id":"a"}`)))
+	require.NoError(t, pub.Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte(`{"call_id":"a"}`)))
 	buf := onlyBuffer(t, dir, "llm.req")
 	r := &syncRecorder{}
 	fspub.SetSyncer(t, r)
@@ -266,7 +270,7 @@ func TestSealMakesTheSegmentDurableEvenWithNoSync(t *testing.T) {
 func TestPublisherHoldsItsFileUntilItSealsIt(t *testing.T) {
 	dir := t.TempDir()
 	pub := newPub(t, dir)
-	require.NoError(t, pub.Publish(t.Context(), "llm.req", "a.req", []byte(`{"call_id":"a"}`)))
+	require.NoError(t, pub.Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte(`{"call_id":"a"}`)))
 
 	assert.True(t, held(t, onlyBuffer(t, dir, "llm.req")), "an idle publisher still holds its file")
 	require.NoError(t, pub.Close())
@@ -278,8 +282,8 @@ func TestPublisherHoldsItsFileUntilItSealsIt(t *testing.T) {
 func TestCloseSealsFiles(t *testing.T) {
 	dir := t.TempDir()
 	pub := newPub(t, dir)
-	require.NoError(t, pub.Publish(t.Context(), "llm.req", "a.req", []byte(`{"call_id":"a"}`)))
-	require.NoError(t, pub.Publish(t.Context(), "llm.resp", "a.resp", []byte(`{"call_id":"a"}`)))
+	require.NoError(t, pub.Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte(`{"call_id":"a"}`)))
+	require.NoError(t, pub.Publish(t.Context(), llmcapture.KindResponse, "llm.resp", "a.resp", []byte(`{"call_id":"a"}`)))
 
 	require.NoError(t, pub.Close())
 
@@ -294,7 +298,7 @@ func TestPublishAfterCloseFails(t *testing.T) {
 	pub := newPub(t, dir)
 	require.NoError(t, pub.Close())
 
-	assert.Error(t, pub.Publish(t.Context(), "llm.req", "a.req", []byte(`{}`)))
+	assert.Error(t, pub.Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte(`{}`)))
 	assert.NoDirExists(t, filepath.Join(dir, "llm.req"))
 }
 
@@ -314,9 +318,9 @@ func TestFailedSyncLeavesTheFileToDrain(t *testing.T) {
 	pub := newPub(t, dir)
 	fspub.SetSyncer(t, &failingSyncer{})
 
-	require.Error(t, pub.Publish(t.Context(), "llm.req", "a.req", []byte(`{"call_id":"a"}`)))
+	require.Error(t, pub.Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte(`{"call_id":"a"}`)))
 	failed := onlyBuffer(t, dir, "llm.req")
-	require.NoError(t, pub.Publish(t.Context(), "llm.req", "b.req", []byte(`{"call_id":"b"}`)))
+	require.NoError(t, pub.Publish(t.Context(), llmcapture.KindRequest, "llm.req", "b.req", []byte(`{"call_id":"b"}`)))
 
 	assert.False(t, held(t, failed), "the abandoned file is released")
 	require.NoError(t, fspub.Drain(dir))
@@ -330,7 +334,7 @@ func TestFirstPublishSyncsEveryCreatedDirEntry(t *testing.T) {
 	r := &syncRecorder{}
 	fspub.SetSyncer(t, r)
 
-	require.NoError(t, newPub(t, dir).Publish(t.Context(), "llm.req", "a.req", []byte(`{}`)))
+	require.NoError(t, newPub(t, dir).Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte(`{}`)))
 
 	assert.Subset(t, r.names, []string{
 		root,
@@ -354,7 +358,7 @@ func TestPublishWorksUnderParentItCannotRead(t *testing.T) {
 	require.NoError(t, os.Chmod(parent, 0o311))
 	t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
 
-	assert.NoError(t, newPub(t, dir).Publish(t.Context(), "llm.req", "a.req", []byte(`{}`)))
+	assert.NoError(t, newPub(t, dir).Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte(`{}`)))
 }
 
 func TestPublishSyncsTheParentOfAnExistingDir(t *testing.T) {
@@ -365,7 +369,7 @@ func TestPublishSyncsTheParentOfAnExistingDir(t *testing.T) {
 	r := &syncRecorder{}
 	fspub.SetSyncer(t, r)
 
-	require.NoError(t, newPub(t, dir).Publish(t.Context(), "llm.req", "a.req", []byte(`{}`)))
+	require.NoError(t, newPub(t, dir).Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte(`{}`)))
 
 	assert.Contains(t, r.names, parent)
 }
@@ -392,7 +396,7 @@ func TestPublishIgnoresAParentAboveDirThatCannotBeSynced(t *testing.T) {
 			// dir is a mount point whose parent's filesystem rejects dir fsyncs.
 			fspub.SetSyncer(t, failingDirSyncer{dir: parent, err: errno})
 
-			assert.NoError(t, newPub(t, dir).Publish(t.Context(), "llm.req", "a.req", []byte(`{}`)))
+			assert.NoError(t, newPub(t, dir).Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte(`{}`)))
 		})
 	}
 }
@@ -401,7 +405,7 @@ func TestPublishFailsWhenDirCannotBeSynced(t *testing.T) {
 	dir := t.TempDir()
 	fspub.SetSyncer(t, failingDirSyncer{dir: dir, err: syscall.EINVAL})
 
-	assert.ErrorIs(t, newPub(t, dir).Publish(t.Context(), "llm.req", "a.req", []byte(`{}`)), syscall.EINVAL)
+	assert.ErrorIs(t, newPub(t, dir).Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte(`{}`)), syscall.EINVAL)
 }
 
 // contendedFlocker fails every buffer file flock with EWOULDBLOCK and calls
@@ -430,7 +434,7 @@ func TestPublishStopsRetryingTheFlockWhenContextEnds(t *testing.T) {
 	defer cancel()
 	fspub.SetFlocker(t, &contendedFlocker{cancel: cancel})
 
-	err := newPub(t, t.TempDir()).Publish(ctx, "llm.req", "a.req", []byte(`{}`))
+	err := newPub(t, t.TempDir()).Publish(ctx, llmcapture.KindRequest, "llm.req", "a.req", []byte(`{}`))
 
 	assert.ErrorIs(t, err, context.Canceled)
 }
@@ -445,13 +449,13 @@ func TestPublishCreatesDirUnderParentItCannotRead(t *testing.T) {
 	require.NoError(t, os.Chmod(parent, 0o311))
 	t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
 
-	assert.NoError(t, newPub(t, filepath.Join(parent, "capture")).Publish(t.Context(), "llm.req", "a.req", []byte(`{}`)))
+	assert.NoError(t, newPub(t, filepath.Join(parent, "capture")).Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte(`{}`)))
 }
 
 func TestFilesArePrivate(t *testing.T) {
 	dir := t.TempDir()
 	pub := newPub(t, dir)
-	require.NoError(t, pub.Publish(t.Context(), "llm.req", "a.req", []byte(`{}`)))
+	require.NoError(t, pub.Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte(`{}`)))
 	writeBuffer(t, dir, "llm.req", "orphan.jsonl", "{}\n")
 	require.NoError(t, fspub.Drain(dir))
 	require.NoError(t, pub.Close())
@@ -476,7 +480,7 @@ func TestNoSyncPublishSkipsTheFileFsync(t *testing.T) {
 	fspub.SetSyncer(t, r)
 	pub := newPub(t, dir, fspub.NoSync())
 
-	require.NoError(t, pub.Publish(t.Context(), "llm.req", "a.req", []byte(`{"call_id":"a"}`)))
+	require.NoError(t, pub.Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte(`{"call_id":"a"}`)))
 
 	path := onlyBuffer(t, dir, "llm.req")
 	assert.NotContains(t, r.names, path)
@@ -487,7 +491,7 @@ func TestPublishFailsWithEmptyDir(t *testing.T) {
 	cwd := t.TempDir()
 	t.Chdir(cwd)
 
-	assert.Error(t, newPub(t, "").Publish(t.Context(), "llm.req", "a.req", []byte(`{}`)))
+	assert.Error(t, newPub(t, "").Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte(`{}`)))
 	assert.NoDirExists(t, filepath.Join(cwd, "llm.req"))
 }
 
@@ -509,7 +513,7 @@ func TestDrainMovesOrphanedFilesToOneSegmentPerSubject(t *testing.T) {
 func TestDrainLeavesFilesAPublisherHolds(t *testing.T) {
 	dir := t.TempDir()
 	pub := newPub(t, dir)
-	require.NoError(t, pub.Publish(t.Context(), "llm.req", "a.req", []byte(`{"call_id":"a"}`)))
+	require.NoError(t, pub.Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte(`{"call_id":"a"}`)))
 
 	require.NoError(t, pub.Drain())
 
@@ -626,7 +630,9 @@ func TestPublisherReplacesAFileDrainTookBeforeItLockedIt(t *testing.T) {
 		g := &gateFlocker{pattern: "*.jsonl", release: make(chan struct{})}
 		fspub.SetFlocker(t, g)
 		done := make(chan error, 1)
-		go func() { done <- pub.Publish(t.Context(), "llm.req", "a.req", []byte(`{"call_id":"a"}`)) }()
+		go func() {
+			done <- pub.Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte(`{"call_id":"a"}`))
+		}()
 		synctest.Wait() // the publisher created its file and is about to lock it
 
 		require.NoError(t, fspub.Drain(dir)) // takes the empty file
@@ -789,13 +795,13 @@ func TestPublishDoesNotWaitForASealInProgress(t *testing.T) {
 		// Stalls only the seal: a NoSync publish never fsyncs its file.
 		s := &stallingSyncer{release: make(chan struct{})}
 		fspub.SetSyncer(t, s)
-		require.NoError(t, pub.Publish(t.Context(), "llm.req", "a.req", []byte(`{"call_id":"a"}`)))
+		require.NoError(t, pub.Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte(`{"call_id":"a"}`)))
 		time.Sleep(time.Minute)
 		synctest.Wait() // the seal is stuck fsyncing a minute of NoSync writes
 		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 		defer cancel()
 
-		err := pub.Publish(ctx, "llm.req", "b.req", []byte(`{"call_id":"b"}`))
+		err := pub.Publish(ctx, llmcapture.KindRequest, "llm.req", "b.req", []byte(`{"call_id":"b"}`))
 
 		require.NoError(t, err)
 		close(s.release)
@@ -880,7 +886,7 @@ func TestTimerSealFailingAfterTheRenameDoesNotPromiseDrain(t *testing.T) {
 		slog.SetDefault(slog.New(r))
 		t.Cleanup(func() { slog.SetDefault(prev) })
 		pub := newPub(t, dir)
-		require.NoError(t, pub.Publish(t.Context(), "llm.req", "a.req", []byte(`{"call_id":"a"}`)))
+		require.NoError(t, pub.Publish(t.Context(), llmcapture.KindRequest, "llm.req", "a.req", []byte(`{"call_id":"a"}`)))
 		s.armed.Store(true)
 
 		time.Sleep(time.Minute)

@@ -87,11 +87,19 @@ const (
 	requiredTimeout = 5 * time.Second
 )
 
+// Kind says which message of a call is published.
+type Kind int
+
+const (
+	KindRequest Kind = iota + 1 // zero Kind is never a valid kind
+	KindResponse
+)
+
 // Publisher sends one message; msgID dedupes retries. Required policies are
 // only as strong as Publish: it must return nil only once the message is
 // stored (e.g. a JetStream publish that waits for the ack).
 type Publisher interface {
-	Publish(ctx context.Context, subject, msgID string, payload []byte) error
+	Publish(ctx context.Context, kind Kind, subject, msgID string, payload []byte) error
 }
 
 // RequestHeader opens every request message; each provider's request type
@@ -252,7 +260,7 @@ func (c Core) publishRequest(ctx context.Context, h RequestHeader, m requestMess
 	if err != nil {
 		return err
 	}
-	return c.publish(ctx, c.policy.Request, c.reqSubject, h.CallID+".req", msg)
+	return c.publish(ctx, c.policy.Request, KindRequest, c.reqSubject, h.CallID+".req", msg)
 }
 
 // publishResponse publishes the call that ran from start to end. Sub uses the
@@ -266,7 +274,7 @@ func publishResponse[T any](ctx context.Context, c Core, call Call[T], callID st
 	if msg.Response, err = responseBody(call, resp, callErr); err != nil {
 		return err
 	}
-	return c.publish(ctx, c.policy.Response, c.respSubject, callID+".resp", msg)
+	return c.publish(ctx, c.policy.Response, KindResponse, c.respSubject, callID+".resp", msg)
 }
 
 // responseBody is what the call got back: the response, or on failure the
@@ -278,7 +286,7 @@ func responseBody[T any](call Call[T], resp T, callErr error) (any, error) {
 	return call.ResponseBody(resp)
 }
 
-func (c Core) publish(ctx context.Context, p WritePolicy, subject, msgID string, msg any) error {
+func (c Core) publish(ctx context.Context, p WritePolicy, kind Kind, subject, msgID string, msg any) error {
 	payload, err := json.Marshal(msg)
 	if err != nil {
 		return fmt.Errorf("json.Marshal(%s): %w", msgID, err)
@@ -291,7 +299,7 @@ func (c Core) publish(ctx context.Context, p WritePolicy, subject, msgID string,
 	}
 	pctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if err := pub.Publish(pctx, subject, msgID, payload); err != nil {
+	if err := pub.Publish(pctx, kind, subject, msgID, payload); err != nil {
 		return fmt.Errorf("Publisher.Publish(%s, %s, %d bytes): %w", subject, msgID, len(payload), err)
 	}
 	return nil

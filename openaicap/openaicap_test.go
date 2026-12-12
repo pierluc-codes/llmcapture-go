@@ -46,7 +46,7 @@ type recordingPublisher struct {
 	failing string // subject whose publishes fail
 }
 
-func (p *recordingPublisher) Publish(ctx context.Context, subject, msgID string, payload []byte) error {
+func (p *recordingPublisher) Publish(ctx context.Context, kind llmcapture.Kind, subject, msgID string, payload []byte) error {
 	p.msgs = append(p.msgs, published{subject: subject, payload: payload})
 	if subject == p.failing {
 		return errors.New("nats down")

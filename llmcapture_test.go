@@ -64,6 +64,7 @@ type published struct {
 	ctxErr error
 	// timeout is how long the publish had until its deadline.
 	timeout time.Duration
+	kind    llmcapture.Kind
 	subject string
 	msgID   string
 	payload []byte
@@ -74,9 +75,9 @@ type recordingPublisher struct {
 	err  error
 }
 
-func (p *recordingPublisher) Publish(ctx context.Context, subject, msgID string, payload []byte) error {
+func (p *recordingPublisher) Publish(ctx context.Context, kind llmcapture.Kind, subject, msgID string, payload []byte) error {
 	deadline, _ := ctx.Deadline()
-	p.msgs = append(p.msgs, published{ctxErr: ctx.Err(), timeout: time.Until(deadline), subject: subject, msgID: msgID, payload: payload})
+	p.msgs = append(p.msgs, published{ctxErr: ctx.Err(), timeout: time.Until(deadline), kind: kind, subject: subject, msgID: msgID, payload: payload})
 	return p.err
 }
 
@@ -230,8 +231,8 @@ type failingOn struct {
 	subject string
 }
 
-func (p *failingOn) Publish(ctx context.Context, subject, msgID string, payload []byte) error {
-	_ = p.recordingPublisher.Publish(ctx, subject, msgID, payload)
+func (p *failingOn) Publish(ctx context.Context, kind llmcapture.Kind, subject, msgID string, payload []byte) error {
+	_ = p.recordingPublisher.Publish(ctx, kind, subject, msgID, payload)
 	if subject == p.subject {
 		return errors.New("nats down")
 	}
@@ -377,9 +378,9 @@ type slowPublisher struct {
 	d time.Duration
 }
 
-func (p *slowPublisher) Publish(ctx context.Context, subject, msgID string, payload []byte) error {
+func (p *slowPublisher) Publish(ctx context.Context, kind llmcapture.Kind, subject, msgID string, payload []byte) error {
 	time.Sleep(p.d)
-	return p.recordingPublisher.Publish(ctx, subject, msgID, payload)
+	return p.recordingPublisher.Publish(ctx, kind, subject, msgID, payload)
 }
 
 func TestDurationExcludesRequestPublish(t *testing.T) {
@@ -440,6 +441,29 @@ func TestBestEffortMessagesGoToTheBestEffortPublisher(t *testing.T) {
 	assert.Equal(t, llmcapture.SubjectRequest, pub.msgs[0].subject)
 	require.Len(t, bestEffort.msgs, 1)
 	assert.Equal(t, llmcapture.SubjectResponse, bestEffort.msgs[0].subject)
+}
+
+func TestPublishPassesTheMessageKind(t *testing.T) {
+	pub := &recordingPublisher{}
+
+	_, err := llmcapture.Capture(t.Context(), llmcapture.NewCore(pub), ok())
+
+	require.NoError(t, err)
+	require.Len(t, pub.msgs, 2)
+	assert.Equal(t, llmcapture.KindRequest, pub.msgs[0].kind)
+	assert.Equal(t, llmcapture.KindResponse, pub.msgs[1].kind)
+}
+
+func TestBestEffortPublisherGetsTheMessageKind(t *testing.T) {
+	pub, bestEffort := &recordingPublisher{}, &recordingPublisher{}
+	core := llmcapture.NewCore(pub, llmcapture.WithBestEffortPublisher(bestEffort))
+
+	_, err := llmcapture.Capture(t.Context(), core, ok())
+
+	require.NoError(t, err)
+	require.Len(t, bestEffort.msgs, 2)
+	assert.Equal(t, llmcapture.KindRequest, bestEffort.msgs[0].kind)
+	assert.Equal(t, llmcapture.KindResponse, bestEffort.msgs[1].kind)
 }
 
 func TestResponseRecordsWhenTheCallFinished(t *testing.T) {

@@ -28,6 +28,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/pierluc-codes/llmcapture-go"
 )
 
 const (
@@ -87,7 +89,7 @@ func New(dir string, opts ...Option) *Publisher {
 	return p
 }
 
-func (p *Publisher) Publish(ctx context.Context, subject, msgID string, payload []byte) error {
+func (p *Publisher) Publish(ctx context.Context, _ llmcapture.Kind, subject, msgID string, payload []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

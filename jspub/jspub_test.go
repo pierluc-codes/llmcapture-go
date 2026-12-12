@@ -38,8 +38,8 @@ func TestPublishStoresOnceWithMsgID(t *testing.T) {
 	require.NoError(t, err)
 	pub := jspub.New(js)
 
-	require.NoError(t, pub.Publish(ctx, "llm.req", "call_1.req", []byte(`{"a":1}`)))
-	require.NoError(t, pub.Publish(ctx, "llm.req", "call_1.req", []byte(`{"a":1}`)))
+	require.NoError(t, pub.Publish(ctx, llmcapture.KindRequest, "llm.req", "call_1.req", []byte(`{"a":1}`)))
+	require.NoError(t, pub.Publish(ctx, llmcapture.KindRequest, "llm.req", "call_1.req", []byte(`{"a":1}`)))
 
 	info, err := stream.Info(ctx)
 	require.NoError(t, err)
@@ -54,7 +54,7 @@ func TestPublishStoresOnceWithMsgID(t *testing.T) {
 func TestPublishFailsWhenNoStreamBindsSubject(t *testing.T) {
 	pub := jspub.New(startJetStream(t))
 
-	err := pub.Publish(t.Context(), "llm.req", "call_1.req", []byte(`{}`))
+	err := pub.Publish(t.Context(), llmcapture.KindRequest, "llm.req", "call_1.req", []byte(`{}`))
 
 	assert.Error(t, err)
 }
