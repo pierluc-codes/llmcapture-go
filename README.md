@@ -1,6 +1,8 @@
 # llmcapture-go
 
-Go implementation of llmcapture (package `llmcapture`):
+Go implementation of llmcapture. The core is package `llmcapture`; each
+provider has its own wrapper package: `genaicap` for Gemini, `openaicap` for
+OpenAI Chat Completions and compatible APIs such as DeepSeek.
 
 ```sh
 go get github.com/pierluc-codes/llmcapture-go
@@ -15,6 +17,7 @@ before the call and `llm.resp` after it.
 import (
 	"github.com/pierluc-codes/llmcapture-go"
 	"github.com/pierluc-codes/llmcapture-go/fspub"
+	"github.com/pierluc-codes/llmcapture-go/genaicap"
 	"google.golang.org/genai"
 )
 
@@ -28,7 +31,7 @@ pub := fspub.New("/var/lib/my-service/llm")
 defer pub.Close() // seals its open files into segments
 
 // 2. Wrap the client once.
-gen := llmcapture.Wrap(client.Models, pub).WithAttr("service", "my-service")
+gen := genaicap.Wrap(client.Models, pub).WithAttr("service", "my-service")
 
 // 3. Per call site: attrs to join on, and what a failed publish does.
 r, err := gen.WithAttr("user_id", "u-42").
@@ -48,6 +51,48 @@ fmt.Println(r.CallID, r.Response.Text())
 
 Code that takes a `*genai.Models`-shaped interface can keep calling
 `gen.GenerateContent(ctx, model, contents, cfg)` instead of `Generate`.
+
+### DeepSeek (OpenAI Chat Completions)
+
+```go
+import (
+	"github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v3/option"
+	"github.com/pierluc-codes/llmcapture-go"
+	"github.com/pierluc-codes/llmcapture-go/fspub"
+	"github.com/pierluc-codes/llmcapture-go/openaicap"
+)
+
+client := openai.NewClient(
+	option.WithBaseURL("https://api.deepseek.com"),
+	option.WithAPIKey(os.Getenv("DEEPSEEK_API_KEY")),
+)
+
+pub := fspub.New("/var/lib/my-service/llm")
+defer pub.Close()
+
+chat := openaicap.Wrap(&client.Chat.Completions, pub).
+	WithAttr("service", "my-service").
+	WithAttr("vendor", "deepseek") // provider is "openai" (the SDK), not the host
+
+params := openai.ChatCompletionNewParams{
+	Model:    "deepseek-flash",
+	Messages: []openai.ChatCompletionMessageParamUnion{openai.UserMessage("Hello")},
+}
+// DeepSeek-only request fields: set them on params, not as per-call
+// RequestOptions, or the capture misses them.
+params.SetExtraFields(map[string]any{"thinking": map[string]any{"type": "enabled"}})
+
+r, err := chat.WithAttr("user_id", "u-42").
+	WithPolicy(llmcapture.Policy{Request: llmcapture.Required}).
+	Complete(ctx, params)
+// handle err as in the Gemini example
+fmt.Println(r.CallID, r.Response.Choices[0].Message.Content)
+```
+
+`New` has openai-go's signature, so a `Capturer` drops in for
+`*openai.ChatCompletionService`; `Complete` returns a `Result` like
+`Generate`. Policies, attrs and options work the same in both packages.
 
 To publish to NATS JetStream instead (a stream must bind `llm.>`):
 
@@ -179,15 +224,21 @@ Subjects below are the defaults. Both messages carry `call_id` (UUIDv7); join
 on it. Message ids are `<call_id>.req` and `<call_id>.resp`, so JetStream
 dedupes a retried publish without dropping one of the pair.
 
-- `llm.req` (`Request`): `call_id`, `started_at`, `model`, `attrs`, `contents`,
-  `config`. Published before the call, so a call that never returns (hang,
+- `llm.req` (`genaicap.Request` or `openaicap.Request`): `call_id`,
+  `started_at`, `provider`, `model`, `attrs`, then `contents` and `config`
+  (Gemini) or `params`, the request body (OpenAI). Published before the call, so a call that never returns (hang,
   crash, OOM kill) still has a record: a request with no response.
-- `llm.resp` (`Response`): `call_id`, `model`, `attrs`, `duration_ns`,
-  `finished_at`, `response`, `error`. Published for every call that returns,
-  failed ones included. `model` and `attrs` repeat the request's, so a
-  response can be attributed even when its request was lost. `duration_ns`
-  times the LLM call only, not the `llm.req` publish; `finished_at` is when
-  that call returned (UTC).
+- `llm.resp` (`llmcapture.Response`): `call_id`, `provider`, `model`, `attrs`,
+  `duration_ns`, `finished_at`, `response`, `error`. Published for every call
+  that returns, failed ones included. `provider`, `model` and `attrs` repeat
+  the request's, so a response can be attributed even when its request was
+  lost. `duration_ns` times the LLM call only, not the `llm.req` publish;
+  `finished_at` is when that call returned (UTC).
+
+`provider` is the SDK shape of the call (`gemini` or `openai`), so one stream
+can hold several providers. It does not record the host: a DeepSeek call is
+`openai`, so tag it with an attr such as `vendor`. `model` is the model the
+caller asked for.
 
 `contents`, `config` and `response` keep genai's JSON field names. Every byte
 field becomes `{sha256, size}` (an `inlineData` blob becomes
@@ -195,6 +246,15 @@ field becomes `{sha256, size}` (an `inlineData` blob becomes
 signatures) are never published; the sha256 is of the raw bytes.
 `config.httpOptions` (transport settings, which may carry auth headers) and
 `response.sdkHttpResponse` (transport headers) are dropped.
+
+OpenAI `params` is the marshaled `ChatCompletionNewParams`, fields set with
+`SetExtraFields` included. Inline media is base64 there, so it is decoded and
+replaced the same way: an `image_url.url` data URL and `file.file_data` become
+`{mimeType, sha256, size}` (no `mimeType` for bare base64), and
+`input_audio.data` becomes `{sha256, size}`. `response` is the raw response
+body, so fields the typed struct drops survive (DeepSeek's
+`reasoning_content`, `prompt_cache_hit_tokens`, `prompt_cache_miss_tokens`),
+except that `choices[].message.audio.data` becomes `{sha256, size}`.
 
 Each `Required` publish has a 5 s timeout, each `BestEffort` one the
 `WithBestEffortTimeout` value. `llm.req` honors the call's context; `llm.resp`
@@ -210,12 +270,19 @@ uses a context detached from it, so a canceled call is still recorded.
 - **Timeouts are ambiguous.** A publish that times out may still have been
   stored. Under `Required` the call fails anyway: a stored request then has no
   response, and a stored response's answer is withheld.
+- **OpenAI per-call `RequestOption`s are not captured.** Options passed to
+  `New`/`Complete` (e.g. `option.WithJSONSet`) change the body after `params`
+  is marshaled. Use `params.SetExtraFields` for extra fields.
 - **fspub is Unix-only** (`syscall.Flock`; it builds only for Unix targets).
 
 ## Scope
 
-Only Gemini (`google.golang.org/genai`) `GenerateContent`. Streaming
-(`GenerateContentStream`) and other providers are not captured.
+- Gemini (`google.golang.org/genai`): `GenerateContent`.
+- OpenAI (`github.com/openai/openai-go/v3`): `Chat.Completions.New`, against
+  OpenAI or a compatible API such as DeepSeek.
+
+Streaming (`GenerateContentStream`, `Chat.Completions.NewStreaming`), the
+OpenAI Responses API and other providers are not captured.
 
 With `jspub`, nothing is stored unless a JetStream stream binds the subjects.
 
@@ -224,3 +291,26 @@ With `jspub`, nothing is stored unless a JetStream stream binds the subjects.
 ```sh
 go test -race ./...
 ```
+
+## Deferred Work
+
+### OpenAI Responses API
+- **Where:** `openaicap/openaicap.go`
+- **Simplified:** only Chat Completions is wrapped, since it is DeepSeek's documented OpenAI-format endpoint.
+- **Failure scenario:** a caller using `client.Responses.New` gets no capture at all.
+- **Path to solution:** a second wrapper over `ResponseService.New` in `openaicap`, publishing the raw body as for Chat Completions. DeepSeek's support for it is unverified (its docs sidebar links a Responses page we have not read).
+- **Added:** 2026-12-11
+
+### Streaming
+- **Where:** `genaicap`, `openaicap`
+- **Simplified:** only non-streaming calls are wrapped.
+- **Failure scenario:** calls through `GenerateContentStream` or `Chat.Completions.NewStreaming` are not captured.
+- **Path to solution:** wrap the stream, publish `llm.req` before it opens and `llm.resp` once it ends (accumulated chunks, or an error if the caller stops early).
+- **Added:** 2026-12-11
+
+### OpenAI per-call RequestOptions
+- **Where:** `openaicap/openaicap.go` (`chatCall.RequestMessage`)
+- **Simplified:** the request is published from `params.MarshalJSON()`; the `opts` passed to `New` are forwarded but not applied to the capture.
+- **Failure scenario:** `chat.New(ctx, params, option.WithJSONSet("thinking", ...))` sends `thinking` to the API but `llm.req` lacks it.
+- **Path to solution:** capture the final body with an `option.WithMiddleware` that reads the outgoing request, at the cost of publishing `llm.req` from inside the HTTP call.
+- **Added:** 2026-12-11
