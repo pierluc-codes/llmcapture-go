@@ -254,7 +254,7 @@ replaced the same way: an `image_url.url` data URL and `file.file_data` become
 `input_audio.data` becomes `{sha256, size}`. `response` is the raw response
 body, so fields the typed struct drops survive (DeepSeek's
 `reasoning_content`, `prompt_cache_hit_tokens`, `prompt_cache_miss_tokens`),
-except that `choices[].message.audio.data` becomes `{sha256, size}`.
+except that `choices[].message.audio.data` becomes `{sha256, size}`. A call the API rejected (an `openai.Error`, e.g. a 400) has the API's whole error body in `response`, redacted the same way (a body that is not JSON, such as a gateway's HTML 502, as a string), since the error's `Error()` gives only the status; an error with no HTTP response (a refused connection) has none.
 
 Each `Required` publish has a 5 s timeout, each `BestEffort` one the
 `WithBestEffortTimeout` value. `llm.req` honors the call's context; `llm.resp`
@@ -314,3 +314,17 @@ go test -race ./...
 - **Failure scenario:** `chat.New(ctx, params, option.WithJSONSet("thinking", ...))` sends `thinking` to the API but `llm.req` lacks it.
 - **Path to solution:** capture the final body with an `option.WithMiddleware` that reads the outgoing request, at the cost of publishing `llm.req` from inside the HTTP call.
 - **Added:** 2026-12-11
+
+### openaicap: one llm.resp can span several HTTP attempts
+- **Where:** `openaicap/openaicap.go` (`chatCall.Do`); openai-go `internal/requestconfig/requestconfig.go:286` (`MaxRetries: 2`), `:416-419` (retried statuses)
+- **Simplified:** the capture wraps the SDK call, so the SDK's own retries happen inside one captured call.
+- **Failure scenario:** a 429 that succeeds on the third attempt is recorded as one successful call, and its `duration_ns` includes both backoff waits; the two 429s are not on record.
+- **Path to solution:** either document `option.WithMaxRetries(0)` and let the caller retry around `Complete`, or capture at the HTTP layer (an `http.RoundTripper`, one message pair per attempt, an `attempt` attr to group them). Check whether `option.WithMiddleware` runs once per attempt, which would make middleware an alternative for SDK users.
+- **Added:** 2026-12-12
+
+### genaicap: API error details are text, not JSON
+- **Where:** `genaicap/genaicap.go`; genai `api_client.go:599-603` (`APIError.Error()`)
+- **Simplified:** a rejected Gemini call is recorded only through `error`, genai's formatted string, which already holds code, message, status and details. No `ErrorBody` was added since nothing is lost.
+- **Failure scenario:** finding every call rejected with reason `API_KEY_INVALID` means matching text in `error` (`Details: [map[... reason:API_KEY_INVALID]]`) instead of querying a JSON field.
+- **Path to solution:** implement `llmcapture.ErrorBodier` in genaicap: `errors.As(err, &genai.APIError{})` and publish its fields as `{"error": {code, message, status, details}}`. Rebuild it from the struct: genai reads the body and does not put it back (`api_client.go:576`).
+- **Added:** 2026-12-12

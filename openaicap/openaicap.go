@@ -4,9 +4,12 @@
 package openaicap
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
@@ -114,6 +117,30 @@ func (c chatCall) ResponseBody(resp *openai.ChatCompletion) (any, error) {
 		if body, err = json.Marshal(resp); err != nil {
 			return nil, fmt.Errorf("json.Marshal(openai.ChatCompletion): %w", err)
 		}
+	}
+	return redactResponse(body)
+}
+
+// ErrorBody returns the API's error body, which openai.Error's Error() leaves
+// out; nil for errors with no response, such as a refused connection.
+func (c chatCall) ErrorBody(err error) (any, error) {
+	var apiErr *openai.Error
+	if !errors.As(err, &apiErr) || apiErr.Response == nil || apiErr.Response.Body == nil {
+		return nil, nil
+	}
+	// The whole body: RawJSON holds only its "error" object.
+	body, readErr := io.ReadAll(apiErr.Response.Body)
+	// Put it back, so the caller can still DumpResponse.
+	apiErr.Response.Body = io.NopCloser(bytes.NewReader(body))
+	if readErr != nil {
+		return nil, fmt.Errorf("io.ReadAll(openai.Error.Response.Body): %w", readErr)
+	}
+	if len(body) == 0 {
+		return nil, nil
+	}
+	// A gateway's HTML or plain-text error still comes back as an openai.Error.
+	if !json.Valid(body) {
+		return string(body), nil
 	}
 	return redactResponse(body)
 }

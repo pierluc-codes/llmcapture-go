@@ -174,6 +174,14 @@ type Call[T any] interface {
 	ResponseBody(resp T) (any, error)
 }
 
+// ErrorBodier is a Call that can also say what a failed call got back, e.g.
+// the API's error body, which an SDK error's Error() leaves out. Capture
+// publishes it as Response.Response when the call fails.
+type ErrorBodier interface {
+	// ErrorBody returns the body behind err, redacted; nil when there is none.
+	ErrorBody(err error) (any, error)
+}
+
 // Outcome is one captured call.
 type Outcome[T any] struct {
 	// Response is the zero T when the call failed or its answer was withheld.
@@ -255,10 +263,19 @@ func publishResponse[T any](ctx context.Context, c Core, call Call[T], callID st
 		msg.Error = callErr.Error()
 	}
 	var err error
-	if msg.Response, err = call.ResponseBody(resp); err != nil {
+	if msg.Response, err = responseBody(call, resp, callErr); err != nil {
 		return err
 	}
 	return c.publish(ctx, c.policy.Response, c.respSubject, callID+".resp", msg)
+}
+
+// responseBody is what the call got back: the response, or on failure the
+// error's body when the call can say what it is.
+func responseBody[T any](call Call[T], resp T, callErr error) (any, error) {
+	if eb, ok := call.(ErrorBodier); ok && callErr != nil {
+		return eb.ErrorBody(callErr)
+	}
+	return call.ResponseBody(resp)
 }
 
 func (c Core) publish(ctx context.Context, p WritePolicy, subject, msgID string, msg any) error {

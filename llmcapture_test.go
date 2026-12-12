@@ -485,3 +485,54 @@ func TestFinishedAtIsTheWallClockWhenTheCallReturned(t *testing.T) {
 	require.Len(t, pub.msgs, 2)
 	assert.Equal(t, end, decode[responseMsg](t, pub.msgs[1].payload).FinishedAt)
 }
+
+// errorBodyCall is a stubCall that can say what its failed call returned.
+type errorBodyCall struct {
+	*stubCall
+	body    any
+	bodyErr error
+	gotErr  error
+}
+
+func (c *errorBodyCall) ErrorBody(err error) (any, error) {
+	c.gotErr = err
+	return c.body, c.bodyErr
+}
+
+func TestCaptureRecordsErrorBody(t *testing.T) {
+	callErr := errors.New("400 Bad Request")
+	pub := &recordingPublisher{}
+	call := &errorBodyCall{stubCall: &stubCall{err: callErr}, body: map[string]any{"error": "missing field"}}
+
+	_, err := llmcapture.Capture(t.Context(), llmcapture.NewCore(pub), call)
+
+	assert.Same(t, callErr, err)
+	assert.Same(t, callErr, call.gotErr)
+	require.Len(t, pub.msgs, 2)
+	res := decode[responseMsg](t, pub.msgs[1].payload)
+	assert.Equal(t, "400 Bad Request", res.Error)
+	assert.Equal(t, "missing field", res.Response["error"])
+}
+
+func TestCaptureSkipsErrorBodyWhenCallSucceeds(t *testing.T) {
+	pub := &recordingPublisher{}
+	call := &errorBodyCall{stubCall: ok(), body: map[string]any{"error": "unused"}}
+
+	_, err := llmcapture.Capture(t.Context(), llmcapture.NewCore(pub), call)
+
+	require.NoError(t, err)
+	assert.Nil(t, call.gotErr)
+	assert.Equal(t, "answer", decode[responseMsg](t, pub.msgs[1].payload).Response["text"])
+}
+
+func TestRequiredResponseFailsWhenErrorBodyFails(t *testing.T) {
+	callErr := errors.New("400 Bad Request")
+	pub := &recordingPublisher{}
+	call := &errorBodyCall{stubCall: &stubCall{err: callErr}, bodyErr: errors.New("bad body")}
+
+	_, err := llmcapture.Capture(t.Context(), llmcapture.NewCore(pub).WithPolicy(llmcapture.Policy{Response: llmcapture.Required}), call)
+
+	assert.ErrorIs(t, err, callErr)
+	assert.ErrorIs(t, err, llmcapture.ErrResponseNotPersisted)
+	assert.Len(t, pub.msgs, 1)
+}

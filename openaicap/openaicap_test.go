@@ -363,3 +363,66 @@ func responseAudio(t *testing.T, payload []byte) map[string]any {
 	res := decode[responseMsg](t, payload)
 	return res.Response["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)["audio"].(map[string]any)
 }
+
+// errorServer answers every request with status and body.
+func errorServer(t *testing.T, status int, contentType, body string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestWrapRecordsAPIErrorBody(t *testing.T) {
+	srv := errorServer(t, http.StatusBadRequest, "application/json",
+		`{"error":{"message":"Missing reasoning_content field","type":"invalid_request_error","code":"invalid_request_error"}}`)
+	client := openai.NewClient(option.WithBaseURL(srv.URL), option.WithAPIKey("k"), option.WithMaxRetries(0))
+	pub := &recordingPublisher{}
+
+	_, err := openaicap.Wrap(&client.Chat.Completions, pub).New(t.Context(), openai.ChatCompletionNewParams{Model: "m"})
+
+	require.Error(t, err)
+	require.Len(t, pub.msgs, 2)
+	res := decode[responseMsg](t, pub.msgs[1].payload)
+	apiErr, _ := res.Response["error"].(map[string]any)
+	assert.Equal(t, "Missing reasoning_content field", apiErr["message"])
+	var sdkErr *openai.Error
+	require.ErrorAs(t, err, &sdkErr)
+	body, readErr := io.ReadAll(sdkErr.Response.Body)
+	require.NoError(t, readErr)
+	assert.Contains(t, string(body), "Missing reasoning_content field", "body left readable for the caller")
+}
+
+func TestWrapRecordsNoBodyForNonAPIError(t *testing.T) {
+	srv := errorServer(t, http.StatusOK, "application/json", "")
+	srv.Close() // connection refused: no response at all
+	client := openai.NewClient(option.WithBaseURL(srv.URL), option.WithAPIKey("k"), option.WithMaxRetries(0))
+	pub := &recordingPublisher{}
+
+	_, err := openaicap.Wrap(&client.Chat.Completions, pub).New(t.Context(), openai.ChatCompletionNewParams{Model: "m"})
+
+	require.Error(t, err)
+	require.Len(t, pub.msgs, 2)
+	res := decode[responseMsg](t, pub.msgs[1].payload)
+	assert.NotEmpty(t, res.Error)
+	assert.Nil(t, res.Response)
+}
+
+func TestWrapRecordsNonJSONErrorBodyAsText(t *testing.T) {
+	srv := errorServer(t, http.StatusBadGateway, "text/html", "<html>502 Bad Gateway</html>")
+	client := openai.NewClient(option.WithBaseURL(srv.URL), option.WithAPIKey("k"), option.WithMaxRetries(0))
+	pub := &recordingPublisher{}
+
+	_, err := openaicap.Wrap(&client.Chat.Completions, pub).New(t.Context(), openai.ChatCompletionNewParams{Model: "m"})
+
+	require.Error(t, err)
+	require.Len(t, pub.msgs, 2, "llm.resp published")
+	res := decode[struct {
+		Response string `json:"response"`
+		Error    string `json:"error"`
+	}](t, pub.msgs[1].payload)
+	assert.Equal(t, "<html>502 Bad Gateway</html>", res.Response)
+}
