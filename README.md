@@ -109,10 +109,11 @@ pub := jspub.New(js)
 ```
 
 The publisher is anything with `Publish(ctx, kind, subject, msgID, payload)`:
-`jspub` (NATS JetStream) and `fspub` (local files) ship with the module.
-`kind` is `llmcapture.KindRequest` or `llmcapture.KindResponse`, so a sink can
-store the two messages apart without parsing the subject; `jspub` and `fspub`
-ignore it.
+`jspub` (NATS JetStream), `fspub` (local files) and `sqlitepub` (a local
+SQLite file) ship with the module. `kind` is `llmcapture.KindRequest` or
+`llmcapture.KindResponse`, so a sink can store the two messages apart without
+parsing the subject; `sqlitepub` uses it to pick the table, `jspub` and
+`fspub` ignore it.
 
 `GenerateContent` has genai's signature, so a `Capturer` drops in for
 `*genai.Models`. `Generate` takes the same arguments and returns a `Result`:
@@ -154,6 +155,8 @@ Both errors wrap `ErrNotPersisted`.
 message is stored. `jspub.New(js)` is a JetStream publisher that waits for the
 PubAck and fails when no stream binds the subject; a core NATS publish returns
 before anything is stored. `fspub.New(dir)` returns once the line is fsynced.
+`sqlitepub.Open(path)` returns once the row is committed with
+`synchronous=FULL`.
 
 ## Filesystem sink
 
@@ -220,6 +223,55 @@ fspub-drain <dir>   # exits 1 on error
 - `Publish` after `Close` fails.
 - Subjects starting with `.` are rejected. Files are `0600` and dirs `0700`
   (they hold prompts), so publishers and `Drain` must run as the same user.
+
+## SQLite sink
+
+```go
+pub, err := sqlitepub.Open("/var/lib/my-service/llm.db")
+if err != nil {
+	return err
+}
+defer pub.Close()
+```
+
+`sqlitepub.Open(path)` stores each message as one row: requests in table
+`llm_req`, responses in `llm_resp`, picked by `kind`. The header fields are
+columns (`call_id`, `provider`, `model`, `attrs`, `started_at` or
+`finished_at`, `duration_ns`, `error`) and `payload` holds the whole message
+as JSON. Rows are queryable in place, with no drain or upload step:
+
+```sh
+sqlite3 /var/lib/my-service/llm.db "
+SELECT q.call_id, q.model, q.attrs ->> 'user_id' AS user_id,
+  r.duration_ns / 1000000 AS ms, r.error
+FROM llm_req AS q
+LEFT JOIN llm_resp AS r
+  ON r.call_id = q.call_id
+ORDER BY q.started_at DESC
+LIMIT 20"
+```
+
+A request with no response row is a call that never returned (or whose
+`llm.resp` was lost).
+
+- `Publish` returns once the row is committed and synced, so a stored
+  message survives power loss.
+- A retried publish is a no-op (`ON CONFLICT (msg_id) DO NOTHING`): no
+  dedupe needed, unlike `fspub`.
+- Any number of `Publisher`s, in one process or several, can write the same
+  file. A new file is in WAL mode, and a writer waits up to 5 s for the lock
+  (`busy_timeout`). WAL needs every process on the same host, so do not put
+  the file on a network filesystem.
+- `Open` creates a missing file `0600` (they hold prompts; the `-wal` and
+  `-shm` files get the same mode). An existing file is used as is: its mode
+  and journal mode are not changed. The tables are created if missing;
+  there are no schema migrations.
+- `attrs` is JSON text, `NULL` when the call had none; `error` is `NULL` for
+  a call that succeeded. Times are RFC 3339 UTC text with all nine
+  fractional digits (`2026-12-12T10:00:05.100000000Z`), so they sort as text.
+- `Publish` returns an error for invalid JSON or an unknown `kind`, and after
+  `Close`.
+- The driver is `modernc.org/sqlite`, pure Go, so no cgo is needed.
 
 ## Messages
 
@@ -330,4 +382,18 @@ go test -race ./...
 - **Simplified:** a rejected Gemini call is recorded only through `error`, genai's formatted string, which already holds code, message, status and details. No `ErrorBody` was added since nothing is lost.
 - **Failure scenario:** finding every call rejected with reason `API_KEY_INVALID` means matching text in `error` (`Details: [map[... reason:API_KEY_INVALID]]`) instead of querying a JSON field.
 - **Path to solution:** implement `llmcapture.ErrorBodier` in genaicap: `errors.As(err, &genai.APIError{})` and publish its fields as `{"error": {code, message, status, details}}`. Rebuild it from the struct: genai reads the body and does not put it back (`api_client.go:576`).
+- **Added:** 2026-12-12
+
+### sqlitepub: no schema migrations
+- **Where:** `sqlitepub/sqlitepub.go:31` (`schema`), `:75` (`Open`)
+- **Simplified:** `Open` runs `CREATE TABLE IF NOT EXISTS` only; migrations were out of scope for the first version.
+- **Failure scenario:** a later version adds a column to `llm_req` and its insert names it; on a file created by this version, `CREATE ... IF NOT EXISTS` skips the table and every `Publish` fails with `no such column`, so every `Required` call fails.
+- **Path to solution:** store a schema version in `PRAGMA user_version` and have `Open` apply numbered `ALTER TABLE` steps in one transaction. Several processes may `Open` one file at once, so the check and the steps must run under `BEGIN IMMEDIATE`.
+- **Added:** 2026-12-12
+
+### sqlitepub: no retention
+- **Where:** `sqlitepub/sqlitepub.go` (`Publisher`)
+- **Simplified:** rows are never deleted; retention was out of scope for the first version.
+- **Failure scenario:** a service making many calls with long prompts fills the disk holding the file; from then on `Publish` fails with `SQLITE_FULL` and every `Required` call fails.
+- **Path to solution:** a `DELETE FROM llm_req WHERE started_at < ?` (and `llm_resp` on `finished_at`), safe now that times sort as text, run by the caller or on a timer. A delete does not shrink the file; `VACUUM` or `auto_vacuum=INCREMENTAL` (set only before the tables are created) is needed for that.
 - **Added:** 2026-12-12
